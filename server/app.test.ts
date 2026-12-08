@@ -8,7 +8,7 @@ import { after, before, describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './app.js';
 import { testProvider } from './billing.js';
-import { testSms } from './phone.js';
+import { testSms, twilioSms } from './phone.js';
 import { openDb, seedDemo } from './db.js';
 
 let server: Server;
@@ -595,6 +595,63 @@ describe('Filo API', () => {
       const hiddenQueue = (await call('/api/admin/reports', admin)).json;
       assert.equal(hiddenQueue[0].hiddenBy, 'admin');
     });
+  });
+
+  it('SMS con Twilio: lo que se envía y los errores comunes', async () => {
+    const sent: { url: string; auth: string; body: URLSearchParams }[] = [];
+    let reply = { status: 201, body: {} as object };
+    const fakeFetch = (async (url: string, init: RequestInit) => {
+      sent.push({ url, auth: (init.headers as Record<string, string>).authorization, body: init.body as URLSearchParams });
+      return new Response(JSON.stringify(reply.body), { status: reply.status });
+    }) as unknown as typeof fetch;
+    const sms = twilioSms({ accountSid: 'AC123', authToken: 'secreto', from: '+15550001111' }, fakeFetch);
+
+    await sms.send('+50760001234', 'Tu código de Filo es 123456.');
+    assert.equal(sent[0].url, 'https://api.twilio.com/2010-04-01/Accounts/AC123/Messages.json');
+    assert.equal(sent[0].auth, `Basic ${Buffer.from('AC123:secreto').toString('base64')}`);
+    assert.equal(sent[0].body.get('To'), '+50760001234');
+    assert.equal(sent[0].body.get('From'), '+15550001111');
+    assert.equal(sent[0].body.get('Body'), 'Tu código de Filo es 123456.');
+
+    const viaService = twilioSms({ accountSid: 'AC123', authToken: 'x', from: 'MG999' }, fakeFetch);
+    await viaService.send('+50760001234', 'hola');
+    assert.equal(sent[1].body.get('MessagingServiceSid'), 'MG999');
+
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      reply = { status: 400, body: { code: 21608, message: 'unverified' } };
+      await assert.rejects(sms.send('+50760001234', 'x'), /solo envía a números verificados/);
+      reply = { status: 400, body: { code: 21211, message: 'invalid To' } };
+      await assert.rejects(sms.send('+50760001234', 'x'), /no puede recibir SMS/);
+      reply = { status: 500, body: {} };
+      await assert.rejects(sms.send('+50760001234', 'x'), /No pudimos enviar el SMS/);
+
+      // Si el envío falla, no queda un código guardado que nunca llegó
+      const verifyGoogle = async (c: string) => ({ sub: c, email: `${c}@gmail.com`, emailVerified: true, name: c });
+      await withServer({ googleClientId: 't', verifyGoogle, smsProvider: sms }, 'twilio', async (url) => {
+        const post = async (path: string, token: string | undefined, body: object) => {
+          const r = await fetch(url + path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: JSON.stringify(body),
+          });
+          return { status: r.status, json: (await r.json()) as any };
+        };
+        const token = (await post('/api/auth/google', undefined, { credential: 'tw' })).json.token;
+        const failed = await post('/api/phone/start', token, { phone: '6000-1234' });
+        assert.equal(failed.status, 502);
+        assert.equal((await post('/api/phone/verify', token, { code: '123456' })).json.error, 'El código venció. Pide uno nuevo.');
+        reply = { status: 201, body: {} };
+        const ok = await post('/api/phone/start', token, { phone: '6000-1234' });
+        assert.equal(ok.status, 201);
+        assert.equal(ok.json.testCode, undefined, 'con Twilio el código no se devuelve: llega por SMS');
+        const code = sent.at(-1)!.body.get('Body')!.match(/(\d{6})/)![1];
+        assert.equal((await post('/api/phone/verify', token, { code })).json.verified, true);
+      });
+    } finally {
+      console.error = errors;
+    }
   });
 
   it('sin cobro, las cuentas nuevas salen de una vez', async () => {
